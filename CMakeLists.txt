@@ -31,6 +31,14 @@ endif()
 enable_language(ASM_MASM)
 
 # ---------------------------------------------------------------------------
+# MASM's ml64.exe cannot create intermediate directories — MSBuild doesn't
+# create them for .asm files either. Pre-create the folder where the .obj
+# will be written so the assembler step succeeds.
+# ---------------------------------------------------------------------------
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/RobRush.dir/Release/src/injector")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/RobRush.dir/Debug/src/injector")
+
+# ---------------------------------------------------------------------------
 # Dependencies — vcpkg provides these via its CMake toolchain file.
 # fmt is NOT requested: spdlog's bundled copy is used (default-features off).
 # nlohmann-json is NOT requested: config uses a simple key=value format.
