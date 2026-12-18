@@ -43,7 +43,7 @@ jobs:
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: '${{ env.VCPKG_ROOT }}'
-          vcpkgGitCommitId: '2026.06.24'
+          vcpkgGitCommitId: 'cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3'
           runVcpkgInstall: false
 
       - name: Verify vcpkg binary
