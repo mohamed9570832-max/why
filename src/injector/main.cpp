@@ -10,12 +10,10 @@
 #include <Windows.h>
 
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <thread>
 
-// spdlog bundles fmt and re-exports the fmt namespace. Using this header
-// keeps us independent of a separate fmt port.
-#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include "injector/injector.hpp"
@@ -53,7 +51,7 @@ int wmain(int, wchar_t**) {
     spdlog::flush_on(spdlog::level::info);
     spdlog::set_level(spdlog::level::info);
 
-    fmt::print("RobRush v1.0.0 — Roblox Executor\n\n");
+    printf("RobRush v1.0.0 - Roblox Executor\n\n");
 
     if (!IsAdmin()) {
         spdlog::error("Administrator privileges required. Relaunch as admin.");
