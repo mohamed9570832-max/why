@@ -1,0 +1,16 @@
+{
+  "name": "robrush",
+  "version-string": "1.0.0",
+  "description": "Roblox Luau executor framework",
+  "dependencies": [
+    {
+      "name": "imgui",
+      "features": ["dx11-binding", "win32-binding"]
+    },
+    "minhook",
+    {
+      "name": "spdlog",
+      "default-features": false
+    }
+  ]
+}
