@@ -1,0 +1,242 @@
+#include "injector/injector.hpp"
+#include "injector/syscall.hpp"
+
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+#include <spdlog/spdlog.h>
+
+namespace Injector {
+
+namespace {
+
+std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return {};
+    auto size = f.tellg();
+    f.seekg(0);
+    std::vector<uint8_t> buf(static_cast<size_t>(size));
+    f.read(reinterpret_cast<char*>(buf.data()), size);
+    return buf;
+}
+
+struct PEInfo {
+    IMAGE_NT_HEADERS64* nt = nullptr;
+    IMAGE_SECTION_HEADER* sections = nullptr;
+    size_t size_of_image = 0;
+    uintptr_t preferred_base = 0;
+    bool has_reloc = false;
+};
+
+PEInfo ParsePE(std::vector<uint8_t>& bytes) {
+    PEInfo info{};
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(bytes.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return info;
+    info.nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes.data() + dos->e_lfanew);
+    if (info.nt->Signature != IMAGE_NT_SIGNATURE) return info;
+
+    info.sections = IMAGE_FIRST_SECTION(info.nt);
+    info.size_of_image = info.nt->OptionalHeader.SizeOfImage;
+    info.preferred_base = info.nt->OptionalHeader.ImageBase;
+    info.has_reloc = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size != 0;
+    return info;
+}
+
+uint32_t RvaToRaw(PEInfo& info, uint32_t rva) {
+    for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
+        const auto& s = info.sections[i];
+        if (rva >= s.VirtualAddress && rva < s.VirtualAddress + s.Misc.VirtualSize) {
+            return rva - s.VirtualAddress + s.PointerToRawData;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
+    auto bytes = ReadFileBytes(dll_path);
+    if (bytes.empty()) {
+        spdlog::error("Could not read DLL: {}", dll_path.string());
+        return false;
+    }
+
+    auto info = ParsePE(bytes);
+    if (!info.nt) {
+        spdlog::error("Invalid PE image");
+        return false;
+    }
+
+    spdlog::info("Mapping image: size=0x{:x} base=0x{:x}",
+                 info.size_of_image, info.preferred_base);
+
+    // Phase 1: Allocate remote memory
+    PVOID remote_base = nullptr;
+    SIZE_T region_size = info.size_of_image;
+    NTSTATUS status = Syscall::NtAllocateVirtualMemory(
+        hProcess, &remote_base, 0, &region_size,
+        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (status != 0 || !remote_base) {
+        spdlog::error("NtAllocateVirtualMemory failed: 0x{:x}", status);
+        return false;
+    }
+    spdlog::info("Allocated at 0x{:p}", remote_base);
+
+    // Phase 2: Copy PE headers
+    SIZE_T written = 0;
+    status = Syscall::NtWriteVirtualMemory(
+        hProcess, remote_base, bytes.data(),
+        info.nt->OptionalHeader.SizeOfHeaders, &written);
+    if (status != 0) {
+        spdlog::error("Header write failed: 0x{:x}", status);
+        return false;
+    }
+
+    // Phase 3: Copy each section
+    for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
+        const auto& s = info.sections[i];
+        if (!s.SizeOfRawData) continue;
+
+        auto dst = reinterpret_cast<uint8_t*>(remote_base) + s.VirtualAddress;
+        auto src = bytes.data() + s.PointerToRawData;
+
+        status = Syscall::NtWriteVirtualMemory(
+            hProcess, dst, const_cast<uint8_t*>(src),
+            s.SizeOfRawData, &written);
+        if (status != 0) {
+            spdlog::error("Section copy failed: 0x{:x}", status);
+            return false;
+        }
+    }
+    spdlog::info("Copied {} sections", info.nt->FileHeader.NumberOfSections);
+
+    // Phase 4: Apply relocations
+    auto delta = reinterpret_cast<intptr_t>(remote_base) -
+                 static_cast<intptr_t>(info.preferred_base);
+    if (delta != 0 && info.has_reloc) {
+        auto& rel_dir = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        auto rel_base = reinterpret_cast<uint8_t*>(remote_base) + rel_dir.VirtualAddress;
+        auto rel_end  = rel_base + rel_dir.Size;
+
+        for (auto p = rel_base; p < rel_end; ) {
+            auto* block = reinterpret_cast<IMAGE_BASE_RELOCATION*>(p);
+            auto count = (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+            auto* entries = reinterpret_cast<WORD*>(block + 1);
+            auto block_dst = reinterpret_cast<uint8_t*>(remote_base) + block->VirtualAddress;
+
+            for (WORD i = 0; i < count; ++i) {
+                WORD type = entries[i] >> 12;
+                WORD offset = entries[i] & 0xFFF;
+                auto where = block_dst + offset;
+
+                if (type == IMAGE_REL_BASED_DIR64) {
+                    uint64_t val = 0;
+                    ReadProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
+                    val += delta;
+                    WriteProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
+                } else if (type == IMAGE_REL_BASED_HIGHLOW) {
+                    uint32_t val = 0;
+                    ReadProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
+                    val += static_cast<uint32_t>(delta);
+                    WriteProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
+                }
+            }
+            p += block->SizeOfBlock;
+        }
+        spdlog::info("Applied relocations (delta: 0x{:x})", delta);
+    }
+
+    // Phase 5: Resolve imports
+    {
+        auto& imp_dir = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (imp_dir.Size) {
+            uint32_t rva = imp_dir.VirtualAddress;
+            while (true) {
+                auto raw = RvaToRaw(info, rva);
+                if (!raw) break;
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(bytes.data() + raw);
+                if (!desc->Name) break;
+
+                auto name_raw = RvaToRaw(info, desc->Name);
+                const char* dll_name = reinterpret_cast<const char*>(bytes.data() + name_raw);
+                HMODULE local_mod = LoadLibraryA(dll_name);
+                if (!local_mod) {
+                    spdlog::error("Cannot load {}", dll_name);
+                    return false;
+                }
+
+                auto thunk_rva = desc->FirstThunk;
+                while (true) {
+                    auto thunk_raw = RvaToRaw(info, thunk_rva);
+                    if (!thunk_raw) break;
+                    auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(bytes.data() + thunk_raw);
+                    if (!thunk->u1.Function) break;
+
+                    auto func_raw = RvaToRaw(info, static_cast<uint32_t>(thunk->u1.AddressOfData));
+                    auto* hint = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(bytes.data() + func_raw);
+                    const char* func_name = reinterpret_cast<const char*>(hint->Name);
+
+                    uintptr_t func_addr = reinterpret_cast<uintptr_t>(
+                        GetProcAddress(local_mod, func_name));
+                    if (!func_addr) {
+                        spdlog::error("Unresolved: {}!{}", dll_name, func_name);
+                        return false;
+                    }
+
+                    auto remote_thunk = reinterpret_cast<uint8_t*>(remote_base) + thunk_rva;
+                    WriteProcessMemory(hProcess, remote_thunk, &func_addr, sizeof(func_addr), nullptr);
+
+                    thunk_rva += sizeof(IMAGE_THUNK_DATA64);
+                }
+                rva += sizeof(IMAGE_IMPORT_DESCRIPTOR);
+            }
+        }
+    }
+    spdlog::info("Imports resolved");
+
+    // Phase 6: Reprotect sections to their intended permissions
+    for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
+        const auto& s = info.sections[i];
+        DWORD prot = PAGE_READONLY;
+        if (s.Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+            prot = (s.Characteristics & IMAGE_SCN_MEM_WRITE)
+                ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+        } else if (s.Characteristics & IMAGE_SCN_MEM_WRITE) {
+            prot = PAGE_READWRITE;
+        } else if (s.Characteristics & IMAGE_SCN_MEM_READ) {
+            prot = PAGE_READONLY;
+        }
+
+        auto dst = reinterpret_cast<uint8_t*>(remote_base) + s.VirtualAddress;
+        SIZE_T sz = s.Misc.VirtualSize;
+        ULONG old = 0;
+        Syscall::NtProtectVirtualMemory(hProcess, reinterpret_cast<PVOID*>(&dst), &sz, prot, &old);
+    }
+
+    // Phase 7: Trigger DLL entry point
+    auto entry = reinterpret_cast<uintptr_t>(remote_base) + info.nt->OptionalHeader.AddressOfEntryPoint;
+    if (entry == reinterpret_cast<uintptr_t>(remote_base)) {
+        spdlog::error("No entry point");
+        return false;
+    }
+
+    HANDLE hThread = nullptr;
+    status = Syscall::NtCreateThreadEx(
+        &hThread, THREAD_ALL_ACCESS, nullptr, hProcess,
+        reinterpret_cast<PVOID>(entry), remote_base,
+        0, 0, 0, 0, nullptr);
+
+    if (status != 0 || !hThread) {
+        spdlog::error("NtCreateThreadEx failed: 0x{:x}", status);
+        return false;
+    }
+
+    WaitForSingleObject(hThread, 5000);
+    CloseHandle(hThread);
+
+    spdlog::info("Entry point triggered at 0x{:p}", reinterpret_cast<void*>(entry));
+    return true;
+}
+
+}  // namespace Injector
