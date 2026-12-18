@@ -9,9 +9,22 @@ if(NOT WIN32)
     message(FATAL_ERROR "RobRush is Windows-only.")
 endif()
 
-# MSVC must use /utf-8 for spdlog's bundled fmt (Unicode string literals).
+# ---------------------------------------------------------------------------
+# CRITICAL: match vcpkg's x64-windows-static triplet.
+# That triplet builds dependencies with the STATIC CRT (MT, /MT).
+# If our own targets use the default dynamic CRT (MD), the linker will
+# produce LNK2038 "mismatch detected for 'RuntimeLibrary'".
+# ---------------------------------------------------------------------------
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# ---------------------------------------------------------------------------
+# /utf-8 — MSVC needs this for spdlog's bundled fmt Unicode literals.
+# IMPORTANT: apply only to C and C++ languages — MASM (ml64) rejects /utf-8
+# with warning A4018 and can fail the build.
+# ---------------------------------------------------------------------------
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/utf-8>)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 endif()
 
 # MASM for the x64 syscall stub.
