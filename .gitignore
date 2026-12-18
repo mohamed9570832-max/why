@@ -1,0 +1,14 @@
+build/
+out/
+vcpkg/
+vcpkg_installed/
+staging/
+*.zip
+*.log
+*.user
+*.suo
+.vs/
+.vscode/
+*.pdb
+*.ilk
+*.obj
