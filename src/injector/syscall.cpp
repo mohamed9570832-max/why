@@ -5,8 +5,13 @@
 
 #include "injector/syscall.hpp"
 
-#include <winternl.h>
 #include <cstring>
+
+// STATUS_UNSUCCESSFUL is defined in <ntstatus.h>, which conflicts with
+// <winternl.h>. Define the one constant we need here.
+#ifndef STATUS_UNSUCCESSFUL
+#define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001L)
+#endif
 
 // Defined in syscall.asm.
 extern "C" uint64_t RobRushSyscallDirect(
@@ -43,6 +48,11 @@ uint32_t SafeSSN(const char* fn_name) {
     return ExtractSSN(fn);
 }
 
+// Widen ULONG (32-bit) to void* (64-bit) without triggering C4312 warning.
+inline void* UlongToPtr(ULONG v) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(v));
+}
+
 }  // namespace
 
 uint32_t GetSSN(const char* function_name) {
@@ -64,9 +74,12 @@ NTSTATUS NtAllocateVirtualMemory(HANDLE process, PVOID* base, ULONG_PTR zero_bit
 
     return static_cast<NTSTATUS>(Invoke(
         ssn,
-        process, base, reinterpret_cast<void*>(zero_bits),
-        size, reinterpret_cast<void*>(allocation_type),
-        reinterpret_cast<void*>(protect)
+        process,
+        base,
+        reinterpret_cast<void*>(zero_bits),
+        size,
+        UlongToPtr(allocation_type),
+        UlongToPtr(protect)
     ));
 }
 
@@ -76,7 +89,12 @@ NTSTATUS NtWriteVirtualMemory(HANDLE process, PVOID base, PVOID buffer,
     if (!ssn) return STATUS_UNSUCCESSFUL;
 
     return static_cast<NTSTATUS>(Invoke(
-        ssn, process, base, buffer, reinterpret_cast<void*>(size), bytes_written
+        ssn,
+        process,
+        base,
+        buffer,
+        reinterpret_cast<void*>(size),
+        bytes_written
     ));
 }
 
@@ -86,8 +104,12 @@ NTSTATUS NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T size,
     if (!ssn) return STATUS_UNSUCCESSFUL;
 
     return static_cast<NTSTATUS>(Invoke(
-        ssn, process, base, size,
-        reinterpret_cast<void*>(new_protect), old_protect
+        ssn,
+        process,
+        base,
+        size,
+        UlongToPtr(new_protect),
+        old_protect
     ));
 }
 
@@ -96,7 +118,11 @@ NTSTATUS NtFreeVirtualMemory(HANDLE process, PVOID* base, PSIZE_T size, ULONG fr
     if (!ssn) return STATUS_UNSUCCESSFUL;
 
     return static_cast<NTSTATUS>(Invoke(
-        ssn, process, base, size, reinterpret_cast<void*>(free_type)
+        ssn,
+        process,
+        base,
+        size,
+        UlongToPtr(free_type)
     ));
 }
 
