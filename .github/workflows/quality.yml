@@ -1,0 +1,24 @@
+name: Quality Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  metrics:
+    name: Source metrics
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report source metrics
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Include *.cpp,*.hpp,*.asm src
+          $total = ($files | Get-Content | Measure-Object -Line).Lines
+          Write-Host "Source files: $($files.Count)"
+          Write-Host "Total lines:  $total"
+          if ($total -gt 15000) {
+            Write-Host "::warning::Source size exceeds 15k lines"
+          }
