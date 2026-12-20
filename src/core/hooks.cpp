@@ -8,6 +8,7 @@
 #include <MinHook.h>
 
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 
 #include <d3d11.h>
@@ -16,8 +17,6 @@
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
-// Forward declaration — external C++ linkage, defined in imgui_impl_win32.cpp.
-// MUST live outside any anonymous namespace to keep external linkage.
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -173,12 +172,26 @@ void InstallPresentHook() {
     void* present_addr = vtable[8];
     void* resize_addr = vtable[13];
 
-    MH_CreateHook(present_addr, &PresentHook,
-                  reinterpret_cast<LPVOID*>(&g_orig_present));
-    MH_CreateHook(resize_addr, &ResizeBuffersHook,
-                  reinterpret_cast<LPVOID*>(&g_orig_resize));
-    MH_EnableHook(present_addr);
-    MH_EnableHook(resize_addr);
+    Console::Info("Installing Present hook...");
+    MH_STATUS st1 = MH_CreateHook(present_addr, &PresentHook,
+                                  reinterpret_cast<LPVOID*>(&g_orig_present));
+    Console::Info("  MH_CreateHook(Present) = " + std::to_string(static_cast<int>(st1)));
+
+    MH_STATUS st2 = MH_CreateHook(resize_addr, &ResizeBuffersHook,
+                                  reinterpret_cast<LPVOID*>(&g_orig_resize));
+    Console::Info("  MH_CreateHook(ResizeBuffers) = " + std::to_string(static_cast<int>(st2)));
+
+    MH_STATUS en1 = MH_EnableHook(present_addr);
+    Console::Info("  MH_EnableHook(Present) = " + std::to_string(static_cast<int>(en1)));
+
+    MH_STATUS en2 = MH_EnableHook(resize_addr);
+    Console::Info("  MH_EnableHook(ResizeBuffers) = " + std::to_string(static_cast<int>(en2)));
+
+    if (st1 != MH_OK || en1 != MH_OK) {
+        Console::Error("Present hook FAILED — overlay will not show");
+    } else {
+        Console::Info("Present hook installed OK");
+    }
 
     dev->Release();
     ctx->Release();
@@ -194,9 +207,11 @@ void InstallLuauHook() {
         return;
     }
     Console::Info("luau_load found: hooking");
-    MH_CreateHook(reinterpret_cast<LPVOID>(addr), &LuauLoadHook,
-                  reinterpret_cast<LPVOID*>(&g_orig_luau_load));
-    MH_EnableHook(reinterpret_cast<LPVOID>(addr));
+    MH_STATUS st = MH_CreateHook(reinterpret_cast<LPVOID>(addr), &LuauLoadHook,
+                                 reinterpret_cast<LPVOID*>(&g_orig_luau_load));
+    Console::Info("  MH_CreateHook(luau_load) = " + std::to_string(static_cast<int>(st)));
+    MH_STATUS en = MH_EnableHook(reinterpret_cast<LPVOID>(addr));
+    Console::Info("  MH_EnableHook(luau_load) = " + std::to_string(static_cast<int>(en)));
 }
 
 }  // namespace
