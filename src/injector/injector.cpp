@@ -1,6 +1,8 @@
 #include "injector/injector.hpp"
 #include "injector/syscall.hpp"
 
+#include <Psapi.h>
+#include <TlHelp32.h>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -51,6 +53,52 @@ uint32_t RvaToRaw(PEInfo& info, uint32_t rva) {
         }
     }
     return 0;
+}
+
+HANDLE FindHijackableThread(DWORD pid, uintptr_t mainBase, size_t mainSize,
+                            uintptr_t ntdllBase, uintptr_t ntdllEnd) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
+
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+
+    HANDLE hThread = nullptr;
+
+    if (Thread32First(snapshot, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+
+            HANDLE h = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
+            if (!h) continue;
+
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (!GetThreadContext(h, &ctx)) {
+                CloseHandle(h);
+                continue;
+            }
+
+            uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
+
+            if (ntdllBase && rip >= ntdllBase && rip < ntdllEnd) {
+                CloseHandle(h);
+                continue;
+            }
+
+            if (rip >= mainBase && rip < mainBase + mainSize) {
+                spdlog::info("Found hijackable thread (TID {}): RIP = 0x{:X}",
+                             te.th32ThreadID, rip);
+                hThread = h;
+                break;
+            }
+
+            CloseHandle(h);
+        } while (Thread32Next(snapshot, &te));
+    }
+
+    CloseHandle(snapshot);
+    return hThread;
 }
 
 }  // namespace
@@ -145,6 +193,8 @@ bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
             p += block->SizeOfBlock;
         }
         spdlog::info("Applied relocations (delta: 0x{:x})", delta);
+    } else {
+        spdlog::info("Relocations skipped (delta=0 or no reloc dir)");
     }
 
     // Phase 5: Resolve imports
@@ -152,6 +202,7 @@ bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
         auto& imp_dir = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
         if (imp_dir.Size) {
             uint32_t rva = imp_dir.VirtualAddress;
+            int resolved = 0;
             while (true) {
                 auto raw = RvaToRaw(info, rva);
                 if (!raw) break;
@@ -186,16 +237,17 @@ bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
 
                     auto remote_thunk = reinterpret_cast<uint8_t*>(remote_base) + thunk_rva;
                     WriteProcessMemory(hProcess, remote_thunk, &func_addr, sizeof(func_addr), nullptr);
+                    ++resolved;
 
                     thunk_rva += sizeof(IMAGE_THUNK_DATA64);
                 }
                 rva += sizeof(IMAGE_IMPORT_DESCRIPTOR);
             }
+            spdlog::info("Imports resolved ({} functions)", resolved);
         }
     }
-    spdlog::info("Imports resolved");
 
-    // Phase 6: Reprotect sections to their intended permissions
+    // Phase 6: Reprotect sections
     for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
         const auto& s = info.sections[i];
         DWORD prot = PAGE_READONLY;
@@ -213,29 +265,85 @@ bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
         ULONG old = 0;
         Syscall::NtProtectVirtualMemory(hProcess, reinterpret_cast<PVOID*>(&dst), &sz, prot, &old);
     }
+    spdlog::info("Sections reprotected");
 
-    // Phase 7: Trigger DLL entry point
+    // Phase 7: Thread hijack
     auto entry = reinterpret_cast<uintptr_t>(remote_base) + info.nt->OptionalHeader.AddressOfEntryPoint;
     if (entry == reinterpret_cast<uintptr_t>(remote_base)) {
         spdlog::error("No entry point");
         return false;
     }
+    spdlog::info("Entry point at 0x{:X}", entry);
 
-    HANDLE hThread = nullptr;
-    status = Syscall::NtCreateThreadEx(
-        &hThread, THREAD_ALL_ACCESS, nullptr, hProcess,
-        reinterpret_cast<PVOID>(entry), remote_base,
-        0, 0, 0, 0, nullptr);
+    uintptr_t robloxBase = 0;
+    size_t robloxSize = 0;
+    HMODULE hMods[1024];
+    DWORD cbNeeded = 0;
+    if (EnumProcessModules(hProcess, hMods, sizeof(hMods), &cbNeeded)) {
+        for (unsigned int i = 0; i < (cbNeeded / sizeof(HMODULE)); ++i) {
+            wchar_t name[MAX_PATH];
+            if (GetModuleBaseNameW(hProcess, hMods[i], name, MAX_PATH)) {
+                if (wcscmp(name, L"RobloxPlayerBeta.exe") == 0) {
+                    robloxBase = reinterpret_cast<uintptr_t>(hMods[i]);
+                    MODULEINFO mi{};
+                    if (GetModuleInformation(hProcess, hMods[i], &mi, sizeof(mi))) {
+                        robloxSize = mi.SizeOfImage;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (!robloxBase || !robloxSize) {
+        spdlog::error("Could not locate RobloxPlayerBeta.exe");
+        return false;
+    }
+    spdlog::info("Roblox base=0x{:X} size=0x{:X}", robloxBase, robloxSize);
 
-    if (status != 0 || !hThread) {
-        spdlog::error("NtCreateThreadEx failed: 0x{:x}", status);
+    HMODULE ntdllLocal = GetModuleHandleW(L"ntdll.dll");
+    uintptr_t ntdllBase = reinterpret_cast<uintptr_t>(ntdllLocal);
+    uintptr_t ntdllEnd = ntdllBase + 0x200000;
+    spdlog::info("ntdll range: 0x{:X} - 0x{:X}", ntdllBase, ntdllEnd);
+
+    DWORD pid = GetProcessId(hProcess);
+    spdlog::info("Searching for hijackable thread in PID {}...", pid);
+    HANDLE hThread = FindHijackableThread(pid, robloxBase, robloxSize,
+                                          ntdllBase, ntdllEnd);
+    if (!hThread) {
+        spdlog::error("No suitable thread found for hijacking");
         return false;
     }
 
-    WaitForSingleObject(hThread, 5000);
+    spdlog::info("Suspending thread...");
+    if (SuspendThread(hThread) == static_cast<DWORD>(-1)) {
+        spdlog::error("SuspendThread failed: {}", GetLastError());
+        CloseHandle(hThread);
+        return false;
+    }
+
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    if (!GetThreadContext(hThread, &ctx)) {
+        spdlog::error("GetThreadContext failed: {}", GetLastError());
+        ResumeThread(hThread);
+        CloseHandle(hThread);
+        return false;
+    }
+    spdlog::info("Old RIP = 0x{:X}", static_cast<uintptr_t>(ctx.Rip));
+
+    ctx.Rip = entry;
+    if (!SetThreadContext(hThread, &ctx)) {
+        spdlog::error("SetThreadContext failed: {}", GetLastError());
+        ResumeThread(hThread);
+        CloseHandle(hThread);
+        return false;
+    }
+    spdlog::info("New RIP = 0x{:X}", entry);
+
+    ResumeThread(hThread);
     CloseHandle(hThread);
 
-    spdlog::info("Entry point triggered at 0x{:p}", reinterpret_cast<void*>(entry));
+    spdlog::info("Thread resumed. DllMain should be executing now.");
     return true;
 }
 
