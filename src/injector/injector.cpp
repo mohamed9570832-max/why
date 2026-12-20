@@ -55,6 +55,8 @@ uint32_t RvaToRaw(PEInfo& info, uint32_t rva) {
     return 0;
 }
 
+// Find a thread whose RIP sits inside RobloxPlayerBeta.exe, skipping ntdll
+// (hijacking waiting threads inside ntdll causes crashes / freezes).
 HANDLE FindHijackableThread(DWORD pid, uintptr_t mainBase, size_t mainSize,
                             uintptr_t ntdllBase, uintptr_t ntdllEnd) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -81,11 +83,13 @@ HANDLE FindHijackableThread(DWORD pid, uintptr_t mainBase, size_t mainSize,
 
             uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
 
+            // Skip threads sitting in ntdll (waiting threads).
             if (ntdllBase && rip >= ntdllBase && rip < ntdllEnd) {
                 CloseHandle(h);
                 continue;
             }
 
+            // Prefer threads inside the main module.
             if (rip >= mainBase && rip < mainBase + mainSize) {
                 spdlog::info("Found hijackable thread (TID {}): RIP = 0x{:X}",
                              te.th32ThreadID, rip);
@@ -275,6 +279,7 @@ bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
     }
     spdlog::info("Entry point at 0x{:X}", entry);
 
+    // Find RobloxPlayerBeta.exe base + size, and ntdll range
     uintptr_t robloxBase = 0;
     size_t robloxSize = 0;
     HMODULE hMods[1024];
@@ -302,6 +307,7 @@ bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
 
     HMODULE ntdllLocal = GetModuleHandleW(L"ntdll.dll");
     uintptr_t ntdllBase = reinterpret_cast<uintptr_t>(ntdllLocal);
+    // Approximate ntdll range (2 MB is enough for the .text section)
     uintptr_t ntdllEnd = ntdllBase + 0x200000;
     spdlog::info("ntdll range: 0x{:X} - 0x{:X}", ntdllBase, ntdllEnd);
 
