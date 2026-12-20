@@ -1,333 +1,137 @@
-#include "injector/injector.hpp"
+// Direct syscall layer.
+//
+// The low-level syscall instruction lives in syscall.asm (MASM). This file
+// builds the SSN table and exposes typed wrappers for the injector.
+
 #include "injector/syscall.hpp"
 
-#include <TlHelp32.h>
 #include <cstring>
-#include <fstream>
-#include <vector>
 
-#include <spdlog/spdlog.h>
+#ifndef STATUS_UNSUCCESSFUL
+#define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001L)
+#endif
 
-namespace Injector {
+// Defined in syscall.asm.
+extern "C" uint64_t RobRushSyscallDirect(
+    void* a1, void* a2, void* a3, void* a4,
+    void* a5, void* a6, uint32_t ssn);
+
+namespace Syscall {
 
 namespace {
 
-std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    auto size = f.tellg();
-    f.seekg(0);
-    std::vector<uint8_t> buf(static_cast<size_t>(size));
-    f.read(reinterpret_cast<char*>(buf.data()), size);
-    return buf;
-}
-
-struct PEInfo {
-    IMAGE_NT_HEADERS64* nt = nullptr;
-    IMAGE_SECTION_HEADER* sections = nullptr;
-    size_t size_of_image = 0;
-    uintptr_t preferred_base = 0;
-    bool has_reloc = false;
-};
-
-PEInfo ParsePE(std::vector<uint8_t>& bytes) {
-    PEInfo info{};
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(bytes.data());
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return info;
-    info.nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes.data() + dos->e_lfanew);
-    if (info.nt->Signature != IMAGE_NT_SIGNATURE) return info;
-
-    info.sections = IMAGE_FIRST_SECTION(info.nt);
-    info.size_of_image = info.nt->OptionalHeader.SizeOfImage;
-    info.preferred_base = info.nt->OptionalHeader.ImageBase;
-    info.has_reloc = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size != 0;
-    return info;
-}
-
-uint32_t RvaToRaw(PEInfo& info, uint32_t rva) {
-    for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
-        const auto& s = info.sections[i];
-        if (rva >= s.VirtualAddress && rva < s.VirtualAddress + s.Misc.VirtualSize) {
-            return rva - s.VirtualAddress + s.PointerToRawData;
+uint32_t ExtractSSN(uintptr_t fn) {
+    auto* p = reinterpret_cast<uint8_t*>(fn);
+    if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0xD1 && p[3] == 0xB8) {
+        uint32_t ssn = 0;
+        std::memcpy(&ssn, p + 4, 4);
+        return ssn;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (p[i] == 0x4C && p[i + 1] == 0x8B && p[i + 2] == 0xD1 &&
+            p[i + 3] == 0xB8) {
+            uint32_t ssn = 0;
+            std::memcpy(&ssn, p + i + 4, 4);
+            return ssn;
         }
     }
     return 0;
 }
 
-// --- Thread Hijacking Helper ---
+uint32_t SafeSSN(const char* fn_name) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return 0;
+    auto fn = reinterpret_cast<uintptr_t>(GetProcAddress(ntdll, fn_name));
+    if (!fn) return 0;
+    return ExtractSSN(fn);
+}
 
-// Find a thread in the target process whose RIP is within the main module
-// (RobloxPlayerBeta.exe). Returns 0 if none found.
-HANDLE FindHijackableThread(DWORD pid, uintptr_t moduleBase, size_t moduleSize) {
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
-
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-
-    HANDLE hThread = nullptr;
-
-    if (Thread32First(snapshot, &te)) {
-        do {
-            if (te.th32OwnerProcessID != pid) continue;
-
-            HANDLE h = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
-            if (!h) continue;
-
-            CONTEXT ctx{};
-            ctx.ContextFlags = CONTEXT_CONTROL;
-            if (!GetThreadContext(h, &ctx)) {
-                CloseHandle(h);
-                continue;
-            }
-
-            uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
-            // Check if RIP is inside the main module's address range
-            if (rip >= moduleBase && rip < moduleBase + moduleSize) {
-                spdlog::info("Found hijackable thread (TID: {}) with RIP: 0x{:X}", te.th32ThreadID, rip);
-                hThread = h;
-                break;
-            }
-
-            CloseHandle(h);
-        } while (Thread32Next(snapshot, &te));
-    }
-
-    CloseHandle(snapshot);
-    return hThread;
+inline void* UlongToPtr(ULONG v) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(v));
 }
 
 }  // namespace
 
-bool ManualMap(HANDLE hProcess, const std::filesystem::path& dll_path) {
-    auto bytes = ReadFileBytes(dll_path);
-    if (bytes.empty()) {
-        spdlog::error("Could not read DLL: {}", dll_path.string());
-        return false;
-    }
-
-    auto info = ParsePE(bytes);
-    if (!info.nt) {
-        spdlog::error("Invalid PE image");
-        return false;
-    }
-
-    spdlog::info("Mapping image: size=0x{:x} base=0x{:x}",
-                 info.size_of_image, info.preferred_base);
-
-    // Phase 1: Allocate remote memory
-    PVOID remote_base = nullptr;
-    SIZE_T region_size = info.size_of_image;
-    NTSTATUS status = Syscall::NtAllocateVirtualMemory(
-        hProcess, &remote_base, 0, &region_size,
-        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (status != 0 || !remote_base) {
-        spdlog::error("NtAllocateVirtualMemory failed: 0x{:x}", status);
-        return false;
-    }
-    spdlog::info("Allocated at 0x{:p}", remote_base);
-
-    // Phase 2: Copy PE headers
-    SIZE_T written = 0;
-    status = Syscall::NtWriteVirtualMemory(
-        hProcess, remote_base, bytes.data(),
-        info.nt->OptionalHeader.SizeOfHeaders, &written);
-    if (status != 0) {
-        spdlog::error("Header write failed: 0x{:x}", status);
-        return false;
-    }
-
-    // Phase 3: Copy each section
-    for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
-        const auto& s = info.sections[i];
-        if (!s.SizeOfRawData) continue;
-
-        auto dst = reinterpret_cast<uint8_t*>(remote_base) + s.VirtualAddress;
-        auto src = bytes.data() + s.PointerToRawData;
-
-        status = Syscall::NtWriteVirtualMemory(
-            hProcess, dst, const_cast<uint8_t*>(src),
-            s.SizeOfRawData, &written);
-        if (status != 0) {
-            spdlog::error("Section copy failed: 0x{:x}", status);
-            return false;
-        }
-    }
-    spdlog::info("Copied {} sections", info.nt->FileHeader.NumberOfSections);
-
-    // Phase 4: Apply relocations
-    auto delta = reinterpret_cast<intptr_t>(remote_base) -
-                 static_cast<intptr_t>(info.preferred_base);
-    if (delta != 0 && info.has_reloc) {
-        auto& rel_dir = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-        auto rel_base = reinterpret_cast<uint8_t*>(remote_base) + rel_dir.VirtualAddress;
-        auto rel_end  = rel_base + rel_dir.Size;
-
-        for (auto p = rel_base; p < rel_end; ) {
-            auto* block = reinterpret_cast<IMAGE_BASE_RELOCATION*>(p);
-            auto count = (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
-            auto* entries = reinterpret_cast<WORD*>(block + 1);
-            auto block_dst = reinterpret_cast<uint8_t*>(remote_base) + block->VirtualAddress;
-
-            for (WORD i = 0; i < count; ++i) {
-                WORD type = entries[i] >> 12;
-                WORD offset = entries[i] & 0xFFF;
-                auto where = block_dst + offset;
-
-                if (type == IMAGE_REL_BASED_DIR64) {
-                    uint64_t val = 0;
-                    ReadProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
-                    val += delta;
-                    WriteProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
-                } else if (type == IMAGE_REL_BASED_HIGHLOW) {
-                    uint32_t val = 0;
-                    ReadProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
-                    val += static_cast<uint32_t>(delta);
-                    WriteProcessMemory(hProcess, where, &val, sizeof(val), nullptr);
-                }
-            }
-            p += block->SizeOfBlock;
-        }
-        spdlog::info("Applied relocations (delta: 0x{:x})", delta);
-    }
-
-    // Phase 5: Resolve imports
-    {
-        auto& imp_dir = info.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-        if (imp_dir.Size) {
-            uint32_t rva = imp_dir.VirtualAddress;
-            while (true) {
-                auto raw = RvaToRaw(info, rva);
-                if (!raw) break;
-                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(bytes.data() + raw);
-                if (!desc->Name) break;
-
-                auto name_raw = RvaToRaw(info, desc->Name);
-                const char* dll_name = reinterpret_cast<const char*>(bytes.data() + name_raw);
-                HMODULE local_mod = LoadLibraryA(dll_name);
-                if (!local_mod) {
-                    spdlog::error("Cannot load {}", dll_name);
-                    return false;
-                }
-
-                auto thunk_rva = desc->FirstThunk;
-                while (true) {
-                    auto thunk_raw = RvaToRaw(info, thunk_rva);
-                    if (!thunk_raw) break;
-                    auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(bytes.data() + thunk_raw);
-                    if (!thunk->u1.Function) break;
-
-                    auto func_raw = RvaToRaw(info, static_cast<uint32_t>(thunk->u1.AddressOfData));
-                    auto* hint = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(bytes.data() + func_raw);
-                    const char* func_name = reinterpret_cast<const char*>(hint->Name);
-
-                    uintptr_t func_addr = reinterpret_cast<uintptr_t>(
-                        GetProcAddress(local_mod, func_name));
-                    if (!func_addr) {
-                        spdlog::error("Unresolved: {}!{}", dll_name, func_name);
-                        return false;
-                    }
-
-                    auto remote_thunk = reinterpret_cast<uint8_t*>(remote_base) + thunk_rva;
-                    WriteProcessMemory(hProcess, remote_thunk, &func_addr, sizeof(func_addr), nullptr);
-
-                    thunk_rva += sizeof(IMAGE_THUNK_DATA64);
-                }
-                rva += sizeof(IMAGE_IMPORT_DESCRIPTOR);
-            }
-        }
-    }
-    spdlog::info("Imports resolved");
-
-    // Phase 6: Reprotect sections to their intended permissions
-    for (WORD i = 0; i < info.nt->FileHeader.NumberOfSections; ++i) {
-        const auto& s = info.sections[i];
-        DWORD prot = PAGE_READONLY;
-        if (s.Characteristics & IMAGE_SCN_MEM_EXECUTE) {
-            prot = (s.Characteristics & IMAGE_SCN_MEM_WRITE)
-                ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
-        } else if (s.Characteristics & IMAGE_SCN_MEM_WRITE) {
-            prot = PAGE_READWRITE;
-        } else if (s.Characteristics & IMAGE_SCN_MEM_READ) {
-            prot = PAGE_READONLY;
-        }
-
-        auto dst = reinterpret_cast<uint8_t*>(remote_base) + s.VirtualAddress;
-        SIZE_T sz = s.Misc.VirtualSize;
-        ULONG old = 0;
-        Syscall::NtProtectVirtualMemory(hProcess, reinterpret_cast<PVOID*>(&dst), &sz, prot, &old);
-    }
-
-    // Phase 7: Hijack a thread to execute the DLL entry point
-    auto entry = reinterpret_cast<uintptr_t>(remote_base) + info.nt->OptionalHeader.AddressOfEntryPoint;
-    if (entry == reinterpret_cast<uintptr_t>(remote_base)) {
-        spdlog::error("No entry point");
-        return false;
-    }
-
-    // Get the base address and size of RobloxPlayerBeta.exe for thread selection
-    uintptr_t robloxBase = 0;
-    size_t robloxSize = 0;
-    HMODULE hMods[1024];
-    DWORD cbNeeded;
-    if (EnumProcessModules(hProcess, hMods, sizeof(hMods), &cbNeeded)) {
-        for (unsigned int i = 0; i < (cbNeeded / sizeof(HMODULE)); i++) {
-            wchar_t szModName[MAX_PATH];
-            if (GetModuleBaseNameW(hProcess, hMods[i], szModName, sizeof(szModName) / sizeof(wchar_t))) {
-                if (wcscmp(szModName, L"RobloxPlayerBeta.exe") == 0) {
-                    robloxBase = reinterpret_cast<uintptr_t>(hMods[i]);
-                    MODULEINFO modInfo;
-                    if (GetModuleInformation(hProcess, hMods[i], &modInfo, sizeof(modInfo))) {
-                        robloxSize = modInfo.SizeOfImage;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    if (robloxBase == 0 || robloxSize == 0) {
-        spdlog::error("Could not find RobloxPlayerBeta.exe base address");
-        return false;
-    }
-
-    HANDLE hThread = FindHijackableThread(GetProcessId(hProcess), robloxBase, robloxSize);
-    if (!hThread) {
-        spdlog::error("No suitable thread found for hijacking");
-        return false;
-    }
-
-    // Suspend the thread
-    if (SuspendThread(hThread) == (DWORD)-1) {
-        spdlog::error("SuspendThread failed");
-        CloseHandle(hThread);
-        return false;
-    }
-
-    // Get the context, change RIP to our entry point, and resume
-    CONTEXT ctx{};
-    ctx.ContextFlags = CONTEXT_CONTROL;
-    if (!GetThreadContext(hThread, &ctx)) {
-        spdlog::error("GetThreadContext failed");
-        ResumeThread(hThread);
-        CloseHandle(hThread);
-        return false;
-    }
-
-    ctx.Rip = entry; // Set instruction pointer to our DLL's entry point
-
-    if (!SetThreadContext(hThread, &ctx)) {
-        spdlog::error("SetThreadContext failed");
-        ResumeThread(hThread);
-        CloseHandle(hThread);
-        return false;
-    }
-
-    ResumeThread(hThread);
-    CloseHandle(hThread);
-
-    spdlog::info("Thread hijacked successfully. Entry point executed.");
-    return true;
+uint32_t GetSSN(const char* function_name) {
+    return SafeSSN(function_name);
 }
 
-}  // namespace Injector
+uint64_t Invoke(uint32_t ssn, void* a1, void* a2, void* a3, void* a4,
+                void* a5, void* a6) {
+    if (!ssn) return STATUS_UNSUCCESSFUL;
+    return RobRushSyscallDirect(a1, a2, a3, a4, a5, a6, ssn);
+}
+
+NTSTATUS NtAllocateVirtualMemory(HANDLE process, PVOID* base, ULONG_PTR zero_bits,
+                                 PSIZE_T size, ULONG allocation_type, ULONG protect) {
+    uint32_t ssn = SafeSSN("NtAllocateVirtualMemory");
+    if (!ssn) return STATUS_UNSUCCESSFUL;
+
+    return static_cast<NTSTATUS>(Invoke(
+        ssn,
+        process,
+        base,
+        reinterpret_cast<void*>(zero_bits),
+        size,
+        UlongToPtr(allocation_type),
+        UlongToPtr(protect)
+    ));
+}
+
+NTSTATUS NtWriteVirtualMemory(HANDLE process, PVOID base, PVOID buffer,
+                              SIZE_T size, PSIZE_T bytes_written) {
+    uint32_t ssn = SafeSSN("NtWriteVirtualMemory");
+    if (!ssn) return STATUS_UNSUCCESSFUL;
+
+    return static_cast<NTSTATUS>(Invoke(
+        ssn,
+        process,
+        base,
+        buffer,
+        reinterpret_cast<void*>(size),
+        bytes_written
+    ));
+}
+
+NTSTATUS NtProtectVirtualMemory(HANDLE process, PVOID* base, PSIZE_T size,
+                                ULONG new_protect, PULONG old_protect) {
+    uint32_t ssn = SafeSSN("NtProtectVirtualMemory");
+    if (!ssn) return STATUS_UNSUCCESSFUL;
+
+    return static_cast<NTSTATUS>(Invoke(
+        ssn,
+        process,
+        base,
+        size,
+        UlongToPtr(new_protect),
+        old_protect
+    ));
+}
+
+NTSTATUS NtFreeVirtualMemory(HANDLE process, PVOID* base, PSIZE_T size, ULONG free_type) {
+    uint32_t ssn = SafeSSN("NtFreeVirtualMemory");
+    if (!ssn) return STATUS_UNSUCCESSFUL;
+
+    return static_cast<NTSTATUS>(Invoke(
+        ssn,
+        process,
+        base,
+        size,
+        UlongToPtr(free_type)
+    ));
+}
+
+NTSTATUS NtCreateThreadEx(PHANDLE thread, ACCESS_MASK access, PVOID obj_attr,
+                          HANDLE process, PVOID start, PVOID arg,
+                          ULONG flags, SIZE_T stack_zero, SIZE_T stack_size,
+                          SIZE_T param_size, PVOID param) {
+    using Fn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID,
+                                ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+    auto fn = reinterpret_cast<Fn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateThreadEx"));
+    if (!fn) return STATUS_UNSUCCESSFUL;
+    return fn(thread, access, obj_attr, process, start, arg,
+              flags, stack_zero, stack_size, param_size, param);
+}
+
+}  // namespace Syscall
