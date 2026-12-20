@@ -1,9 +1,4 @@
 // RobRush.exe — launcher / manual-map injector entry.
-//
-// Responsibilities:
-//   1. Ensure admin + target process (RobloxPlayerBeta.exe) is running.
-//   2. Manual-map RobRush.dll into the target via syscall-based primitives.
-//   3. Exit cleanly (the injected DLL takes over from there).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -11,6 +6,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <thread>
 
@@ -46,7 +42,6 @@ static fs::path GetExeDir() {
 int wmain(int, wchar_t**) {
     SetConsoleOutputCP(CP_UTF8);
 
-    // spdlog default logger — route to console with colors.
     spdlog::set_pattern("[%T] [%^%l%$] %v");
     spdlog::flush_on(spdlog::level::info);
     spdlog::set_level(spdlog::level::info);
@@ -55,6 +50,7 @@ int wmain(int, wchar_t**) {
 
     if (!IsAdmin()) {
         spdlog::error("Administrator privileges required. Relaunch as admin.");
+        system("pause");
         return 1;
     }
 
@@ -62,6 +58,7 @@ int wmain(int, wchar_t**) {
     if (!fs::exists(dll_path)) {
         spdlog::error("RobRush.dll not found at: {}", dll_path.string());
         spdlog::info("Place RobRush.exe and RobRush.dll in the same directory.");
+        system("pause");
         return 1;
     }
     spdlog::info("DLL: {}", dll_path.string());
@@ -76,6 +73,7 @@ int wmain(int, wchar_t**) {
     }
     if (pid == 0) {
         spdlog::error("Roblox process not found. Start Roblox first.");
+        system("pause");
         return 1;
     }
     spdlog::info("Found Roblox (pid {})", pid);
@@ -83,6 +81,7 @@ int wmain(int, wchar_t**) {
     HANDLE hProcess = Process::Open(pid);
     if (!hProcess) {
         spdlog::error("OpenProcess failed: {}", GetLastError());
+        system("pause");
         return 1;
     }
     spdlog::info("Opened process handle");
@@ -93,10 +92,12 @@ int wmain(int, wchar_t**) {
 
     if (!ok) {
         spdlog::error("Injection failed");
+        system("pause");
         return 1;
     }
 
     spdlog::info("Injection complete.");
     spdlog::info("Press INSERT in-game to toggle the RobRush overlay.");
+    system("pause");
     return 0;
 }
